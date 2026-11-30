@@ -54,4 +54,4 @@ marca.addEventListener('click', () => {
 const voltarTopo = document.querySelector('.voltar-topo');
 new IntersectionObserver(([cabecalho]) => {
   voltarTopo.hidden = cabecalho.isIntersecting;
-}).observe(document.getElementById('topo'));
+}).observe(document.getElementById('inicio'));

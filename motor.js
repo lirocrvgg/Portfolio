@@ -26,10 +26,12 @@
   let fieldStrength = 1.5;
   let rotorAngle = 0;
   let rotorSpeed = frequency * .93;
+  let traced = reduced.matches ? 1 : 0;
   const levels = [0, 0, 0];
 
   function advance() {
     elapsed += step;
+    traced = Math.min(1, traced + step / 0.85);
     head = (head + 1) % count;
     let horizontal = 0, vertical = 0;
     phases.forEach((_, i) => {
@@ -124,17 +126,17 @@
     phases.forEach(({name, color: baseColor}, i) => {
       const color = dark ? ['#8facff', '#66d6be', '#ffac89'][i] : baseColor;
       const y = 78 + i * 55;
-      label(name, 270, y + 4, color);
+      label(pointer?.phase === i ? name + " " + i * 120 + "°" : name, pointer?.phase === i ? 251 : 270, y + 4, color);
       line(292, y, 467, y, '#a2aec7');
       ctx.beginPath();
-      for (let x = 0; x <= 174; x++) {
+      for (let x = 0; x <= 174 * traced; x++) {
         const sample = history[i][(head + 1 + x) % count];
         const py = y - 17 * sample;
         if (x === 0) ctx.moveTo(292, py);
         else ctx.lineTo(292 + x, py);
       }
-      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke();
-      circle(466, y - 17 * history[i][head], 3, color);
+      ctx.strokeStyle = color; ctx.lineWidth = pointer?.phase === i ? 3.5 : 2; ctx.stroke();
+      if (traced === 1) circle(466, y - 17 * history[i][head], 3, color);
     });
     line(271, 234, 286, 234, legend, 3);
     label('Campo resultante', 293, 239, legend);
@@ -164,7 +166,8 @@
       cancelAnimationFrame(frame);
       frame = previous = 0;
     }
-    button.textContent = playing ? 'Pausar' : 'Animar';
+    const caption = playing ? 'Pausar' : 'Animar';
+    if (button.textContent !== caption) button.textContent = caption;
   }
   document.addEventListener('mudanca-de-tema', draw);
   button.onclick = () => { playing = !playing; schedule(); };
@@ -172,7 +175,8 @@
   document.addEventListener('visibilitychange', schedule);
   new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; schedule(); }).observe(canvas);
   new ResizeObserver(() => {
-    const w = Math.max(1, Math.round(canvas.clientWidth * Math.min(devicePixelRatio, 2)));
+    const w = Math.max(1, Math.round(canvas.clientWidth * Math.min(devicePixelRatio, 1.5)));
+    if (canvas.width === w && canvas.height === Math.round(w * 270/480)) return;
     canvas.width = w; canvas.height = Math.round(w * 270/480);
     draw();
   }).observe(canvas);
@@ -184,7 +188,7 @@
     pointer = x >= 265 && x <= 473 && phase >= 0 && phase < 3
       ? { phase, intensity: .45 + .55 * Math.min(1, (x - 265) / 201) }
       : null;
-    draw();
+    if (!frame) draw();
   }
   function release() { pointer = null; draw(); }
   canvas.onpointermove = canvas.onpointerdown = interact;

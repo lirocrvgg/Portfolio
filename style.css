@@ -79,3 +79,19 @@ footer {padding-right:72px}
 [data-tema="escuro"] .marca-instituicao {background:white;border-radius:4px}
 @media(max-width:720px){header{gap:8px}header #tema{margin-left:auto}header #social{margin-left:0;padding-inline:10px}.brand{gap:8px}}
 @media(max-width:380px){header{gap:5px}.brand{font-size:14px}.poste{width:34px;height:34px}header #social{font-size:12px;padding-inline:8px}}
+
+.specialty{min-height:1.5em;font:600 clamp(16px,2vw,21px)/1.5 monospace;color:#002fa7}
+.specialty::after{content:'▏'}
+[data-tema="escuro"] .specialty{color:#9bb2ff}
+.cards .feature{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:clamp(18px,4vw,52px);align-items:center}
+.preview,.process{border-radius:12px;background:#171a21;color:#f7f8fa;overflow:hidden}
+.preview{position:relative;height:245px;padding:18px 12% 0}
+.preview img{display:block;width:100%;height:100%;object-fit:cover;object-position:top;border-radius:8px 8px 0 0}
+.belt{position:absolute;bottom:14px;left:12%;right:12%;height:6px;border-radius:6px;background:#8594ab}
+.belt i{display:block;position:absolute;bottom:6px;width:15px;height:15px;background:#38d2c2}
+.feature:hover .belt i,.feature:focus-within .belt i{left:calc(100% - 15px)}
+.belt i{left:0;transition:left 1.4s ease}
+.process{height:175px;display:grid;place-content:center;text-align:center;margin-bottom:19px;line-height:1.4}
+.process b{color:#9bb2ff}.cards details{margin-top:14px}.cards summary{cursor:pointer;font-weight:600}.cards details ol{padding-left:1.4em}
+@media(max-width:700px){.cards .feature{grid-template-columns:1fr}.preview{height:200px}}
+@media(prefers-reduced-motion:reduce){.belt i{transition:none}}

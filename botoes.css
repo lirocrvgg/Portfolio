@@ -1,0 +1,3 @@
+:is(button,.actions a,#links a,.voltar-topo,#enter){border:1px solid #7183a799;box-shadow:inset 0 1px #ffffff55,0 2px 0 #0c205d63,0 4px 12px #002fa721;transition:border-color .2s,box-shadow .2s,transform .2s}
+html body :is(button,.actions a,#links a,.voltar-topo,#enter):is(:hover,:focus-visible){border-color:#619aff;box-shadow:inset 0 1px #ffffff70,0 3px 0 #123a9666,0 0 17px #397dff66;transform:translateY(-1px)}
+html body :is(button,.actions a,#links a,.voltar-topo,#enter):active{transform:translateY(1px);border-color:#a4c7ff;box-shadow:inset 0 2px 4px #09266842,0 0 9px #4585ff55}
