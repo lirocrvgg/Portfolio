@@ -1,0 +1,53 @@
+#abertura{height:max(100svh,480px)}
+html body header#topo{position:fixed;inset:max(4px,env(safe-area-inset-top)) 0 auto;width:min(1180px,96%);margin:auto;background:none;border:0;box-shadow:none;backdrop-filter:none;animation:none;isolation:isolate}
+.ribbon-surface{position:absolute;z-index:-1;inset:0;transform-origin:center top;pointer-events:none;background:linear-gradient(125deg,#0c1730,#112c58 63%,#153e91);border-radius:14px;box-shadow:inset 0 0 0 1px #9ebde247}
+header#topo :is(.brand,nav a){color:#f3f7ff}header#topo nav a[aria-current]{color:#bbd0ff}
+.intro-content{position:absolute;top:0;left:0;width:100%;height:max(100svh,480px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;text-align:center;color:#fff;pointer-events:none}
+.intro-content :is(button,a){pointer-events:auto}.intro-content .copy{order:2}
+.intro-content .copy p{font:14px/1.5 monospace;color:#c4ddff}
+.intro-content h1{font-size:clamp(46px,8vw,92px);line-height:1;letter-spacing:-.075em;margin:15px 0 28px}.intro-content h1 br{display:none}.intro-content h1 em{color:#c8deff}.intro-content h1 em:before{content:' '}
+.intro-content #enter{display:inline-block;color:white;background:#002fa7;border-radius:12px;padding:14px 23px}.intro-content .emblem{order:1;width:min(78%,320px);padding:0;border:0;background:none;box-shadow:none}.emblem svg{display:block;width:100%;height:auto}.emblem .wave{animation:none}
+body>a.voltar-topo{position:fixed;inset:auto max(14px,env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) auto;margin:0;z-index:25}
+@media(max-width:820px){header#topo nav{gap:1px}header#topo nav a{min-height:36px;display:grid;place-items:center}main{width:94%}}
+@media(max-height:540px){.intro-content{gap:4px}.intro-content .emblem{width:155px}.intro-content h1{font-size:40px;margin:7px 0 14px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.intro-content{transform:none!important}}
+:root{--welcome-surface:linear-gradient(124deg,#f3f7ff,#dceaff 66%,#adc9f7);--welcome-ink:#15284b;--welcome-muted:#314f76;--welcome-em:#002fa7}
+[data-tema=escuro]{--welcome-surface:linear-gradient(124deg,#101d37,#192f51 66%,#203e74);--welcome-ink:#f2f7ff;--welcome-muted:#c4ddff;--welcome-em:#c8deff}
+.ribbon-surface{background:var(--welcome-surface);transform-origin:center top}
+.intro-content{left:50%;translate:-50% 0;width:min(88%,850px);height:clamp(300px,52svh,440px);gap:8px;padding:38px 12px 18px;color:var(--welcome-ink)}
+.intro-content .copy p{color:var(--welcome-muted)}.intro-content .copy h1 em{color:var(--welcome-em)}
+.intro-content h1{font-size:clamp(34px,5vw,64px);margin:8px 0 17px}
+html body header#topo .emblem,html body header#topo .emblem:is(:hover,:active,:focus,:focus-visible){width:min(52%,216px);background:transparent;border:0;outline:0;box-shadow:none;transform:none;-webkit-tap-highlight-color:transparent}
+.emblem:focus-visible svg{filter:drop-shadow(0 0 3px #5988e6)}
+header#topo :is(.brand,nav a){color:var(--welcome-ink)}header#topo nav a[aria-current]{color:var(--welcome-em)}
+header#topo .brand{transform:translateY(var(--brand-shift,0));position:relative}
+html[data-tema=claro] .emblem svg path[d^="M172 128"]{stroke:#24477b}
+header#topo .brand{transform:translate(var(--brand-x,0),var(--brand-shift,0))}
+/* One painted surface for the welcome card and its collapsed navigation. */
+html[data-tema] body header#topo{background:transparent;border:none;box-shadow:none;animation:none;backdrop-filter:none}
+#topo .ribbon-surface{inset:0 auto auto 50%;width:min(88%,1000px);height:clamp(310px,56svh,490px);transform:translateX(-50%);border-radius:22px;box-shadow:inset 0 1px #ffffff42,0 14px 54px #081c411c}
+#topo .intro-content{width:min(88%,1000px);height:clamp(310px,56svh,490px)}
+header#topo .brand{transform:translateX(var(--brand-x,0))}
+body>#tema{position:fixed;z-index:32;right:calc(16px + env(safe-area-inset-right));bottom:calc(16px + env(safe-area-inset-bottom));background:var(--welcome-surface);color:var(--welcome-ink);margin:0}
+body>a.voltar-topo{bottom:calc(72px + env(safe-area-inset-bottom));right:calc(15px + env(safe-area-inset-right))}
+@media(max-width:600px){#topo .intro-content{width:94%;height:clamp(318px,52svh,430px)}}
+#topo .intro-content{transform:none}
+html body header#topo .brand .mh-brand{background:none;box-shadow:none;border:0;padding:0;color:var(--welcome-ink)}
+header#topo{padding-right:70px}
+header#topo #tema{position:absolute;inset:auto auto auto auto;right:calc(var(--brand-x,0px) + 12px);top:calc(var(--card-height,68px) - 54px);background:var(--welcome-surface);color:var(--welcome-ink);margin:0;z-index:3}
+#topo #social{margin-right:48px}
+body>a.voltar-topo{bottom:calc(16px + env(safe-area-inset-bottom))}
+.travel-mark{position:fixed;pointer-events:none;top:0;left:0;opacity:0;z-index:1;color:var(--welcome-ink)}
+.travel-mark svg{width:100%;display:block}
+.contact-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.contact-heading h2{margin:0}.mark-dock{display:block;flex:0 0 clamp(65px,16vw,215px);aspect-ratio:340/160}
+@media(max-width:820px){header#topo nav{padding-right:50px}header#topo #social{margin-right:0}.contact-heading h2{font-size:clamp(28px,7vw,44px)}}
+.contact-heading{display:block;position:relative;padding-bottom:clamp(88px,12vw,132px)}
+.pergunta{height:.85em;width:.5em;vertical-align:-.04em;overflow:visible;color:var(--blue);fill:currentColor}
+.contact-wave{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;color:var(--welcome-ink)}
+.contact-wave .signal{stroke:#1254ff}.contact-wave .suffix{opacity:0}
+#contato .contact-heading{padding:0;display:flex;align-items:center;min-height:clamp(74px,10vw,126px)}
+#contato .contact-heading h2{width:max-content;white-space:nowrap;line-height:1.05;font-size:clamp(22px,5.15vw,68px)}
+@media(max-width:600px){#contato .contact-heading h2{font-size:clamp(19px,5.3vw,31px)}}
+.cards .project-cover{display:block;margin:0 0 18px}.project-cover img{display:block;width:100%;height:155px;object-fit:cover;object-position:center 28%;border-radius:10px}
+#links a[href^="mailto:"]{margin-inline-end:36px}.contact-wave{z-index:2}

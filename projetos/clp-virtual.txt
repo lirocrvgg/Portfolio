@@ -1,0 +1,1007 @@
+"""
+CLP VIRTUAL GENERICO - escravo Modbus para testar IHMs sem o CLP
+
+- Importa o programa em LISTA DE INSTRUCOES (IL / mnemonicos estilo FX), o mesmo
+  formato que o TPW-PCLink mostra no modo IL (e Mitsubishi FX, Delta DVP etc.).
+- Mapa de enderecos Modbus configuravel, com predefinicoes (WEG TPW04, Delta DVP)
+  e deslocamento base 0 / base 1.
+- Varias IHMs ao mesmo tempo (Modbus TCP e Modbus RTU sobre TCP).
+- Entradas configuraveis como NF (repouso = 1), botao momentaneo ou chave.
+- Lista de instrucoes ao vivo: verde = resultado logico verdadeiro naquele passo.
+
+Duplo clique para abrir. So precisa do Python 3 (python.org).
+
+Instrucoes suportadas
+  Contatos : LD LDI AND ANI OR ORI LDP LDF ANDP ANDF ORP ORF
+             LD= LD<> LD> LD>= LD< LD<=  (e AND=, OR>, ...)   ex.: LD>= D0 K10
+  Blocos   : ANB ORB MPS MRD MPP INV
+  Saidas   : OUT SET RST PLS PLF   (OUT T K..  /  OUT C K..)
+  Dados    : MOV ADD SUB MUL DIV INC DEC ZRST CMP(nao) ; prefixo D (DMOV) aceito como 16 bits
+  Outros   : NOP END ; comentarios depois de ';' ou '//'
+Operandos  : X Y (octal), M S T C D (decimal), K (decimal), H (hexa)
+Temporizadores: T0-T199 = 100 ms, T200-T245 = 10 ms (configuravel no codigo).
+"""
+
+import json
+import os
+import re
+import socket
+import struct
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+
+# =================================================================== mapas Modbus
+# coils: endereco base (protocolo, base 0) de cada tipo de bit
+# regs : endereco base de cada tipo de registrador
+PRESETS = {
+    "WEG TPW04 (manual, base 0)": {
+        "coils": {"X": 0x0000, "Y": 0x0100, "M": 0x0200, "S": 0x0800, "T": 0x0C00, "C": 0x0E00, "SM": 0x0F00},
+        "regs": {"TV": 0x4000, "CV": 0x4200, "D": 0x4338, "SD": 0x6278},
+        "octal_xy": True, "offset": 0},
+    "WEG TPW04 +1 (driver MODBUS TCP/IP do EasyBuilder)": {
+        "coils": {"X": 0x0000, "Y": 0x0100, "M": 0x0200, "S": 0x0800, "T": 0x0C00, "C": 0x0E00, "SM": 0x0F00},
+        "regs": {"TV": 0x4000, "CV": 0x4200, "D": 0x4338, "SD": 0x6278},
+        "octal_xy": True, "offset": 1},
+    "Delta DVP (base 0)": {
+        "coils": {"S": 0x0000, "X": 0x0400, "Y": 0x0500, "T": 0x0600, "M": 0x0800, "C": 0x0E00, "SM": 0x0F00},
+        "regs": {"TV": 0x0600, "CV": 0x0E00, "D": 0x1000, "SD": 0x1000 + 8000},
+        "octal_xy": True, "offset": 0},
+}
+
+MEM = 0x10000
+
+
+class Memoria:
+    """Bits e registradores internos por tipo, mais a visao Modbus pelo mapa."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.b = {k: bytearray(4096) for k in ("X", "Y", "M", "S", "T", "C")}
+        self.sm = bytearray(512)                 # M8000..M8511
+        self.d = [0] * 8512                       # D0..D8511 (D8000+ especiais)
+        self.tv = [0.0] * 256                     # valor atual dos timers (s)
+        self.cv = [0] * 256
+        self.mapa = dict(PRESETS["WEG TPW04 (manual, base 0)"])
+
+    # ------------- acesso por operando
+    def get(self, tipo, n):
+        if tipo == "M" and n >= 8000:
+            return self.sm[n - 8000]
+        return self.b[tipo][n]
+
+    def put(self, tipo, n, v):
+        v = 1 if v else 0
+        if tipo == "M" and n >= 8000:
+            self.sm[n - 8000] = v
+        else:
+            self.b[tipo][n] = v
+
+    def dget(self, n):
+        return self.d[n]
+
+    def dput(self, n, v):
+        self.d[n] = int(v) & 0xFFFF
+
+    # ------------- visao Modbus
+    def _alvo_coil(self, a):
+        m = self.mapa
+        a -= m["offset"]
+        melhor = None
+        for tipo, base in m["coils"].items():
+            if a >= base and (melhor is None or base > melhor[1]):
+                melhor = (tipo, base)
+        if melhor is None:
+            return None
+        tipo, base = melhor
+        n = a - base
+        if tipo == "SM":
+            return ("M", 8000 + n) if n < 512 else None
+        lim = {"X": 256, "Y": 256, "T": 256, "C": 256, "M": 3072, "S": 4096}[tipo]
+        return (tipo, n) if n < lim else None
+
+    def _alvo_reg(self, a):
+        m = self.mapa
+        a -= m["offset"]
+        melhor = None
+        for tipo, base in m["regs"].items():
+            if a >= base and (melhor is None or base > melhor[1]):
+                melhor = (tipo, base)
+        if melhor is None:
+            return None
+        tipo, base = melhor
+        n = a - base
+        if tipo == "D":
+            return ("D", n) if n < 8000 else None
+        if tipo == "SD":
+            return ("D", 8000 + n) if n < 512 else None
+        if tipo == "TV":
+            return ("TV", n) if n < 256 else None
+        if tipo == "CV":
+            return ("CV", n) if n < 256 else None
+        return None
+
+    def mb_bit(self, a):
+        t = self._alvo_coil(a)
+        return self.get(*t) if t else 0
+
+    def mb_set_bit(self, a, v):
+        t = self._alvo_coil(a)
+        if t:
+            self.put(t[0], t[1], v)
+
+    def mb_reg(self, a):
+        t = self._alvo_reg(a)
+        if not t:
+            return 0
+        if t[0] == "D":
+            return self.d[t[1]]
+        if t[0] == "TV":
+            return int(round(self.tv[t[1]] / Programa.base_timer(t[1]))) & 0xFFFF
+        return self.cv[t[1]] & 0xFFFF
+
+    def mb_set_reg(self, a, v):
+        t = self._alvo_reg(a)
+        if t and t[0] == "D":
+            self.d[t[1]] = v & 0xFFFF
+        elif t and t[0] == "CV":
+            self.cv[t[1]] = v
+
+
+# =================================================================== programa IL
+OPER = re.compile(r"^([XYMSTCDKH])([0-9A-F]+)$", re.I)
+CMPS = ("=", "<>", ">=", "<=", ">", "<")
+
+
+class ErroIL(Exception):
+    pass
+
+
+def operando(txt, linha):
+    m = OPER.match(txt.strip().upper())
+    if not m:
+        raise ErroIL(f"linha {linha}: operando invalido '{txt}'")
+    t, n = m.group(1), m.group(2)
+    if t in "XY":
+        if not re.fullmatch(r"[0-7]+", n):
+            raise ErroIL(f"linha {linha}: {t} usa numeracao octal (0-7): '{txt}'")
+        return (t, int(n, 8))
+    if t == "H":
+        return ("K", int(n, 16))
+    if not n.isdigit():
+        raise ErroIL(f"linha {linha}: numero invalido em '{txt}'")
+    return (t, int(n))
+
+
+class Programa:
+    TEMPO = [(0, 199, 0.1), (200, 255, 0.01)]
+
+    @staticmethod
+    def base_timer(n):
+        for a, b, base in Programa.TEMPO:
+            if a <= n <= b:
+                return base
+        return 0.1
+
+    def __init__(self, texto):
+        self.texto = texto
+        self.passos = []   # (n_linha_fonte, mnem, args, texto_original)
+        self.compilar()
+
+    def compilar(self):
+        for i, bruta in enumerate(self.texto.splitlines(), 1):
+            l = re.split(r";|//", bruta)[0].strip()
+            if not l:
+                continue
+            partes = l.replace(",", " ").split()
+            if re.fullmatch(r"\d+", partes[0]):      # numero de passo do PCLink
+                partes = partes[1:]
+                if not partes:
+                    continue
+            mn = partes[0].upper()
+            args = partes[1:]
+            if mn.startswith("D") and mn[1:] in ("MOV", "ADD", "SUB", "MUL", "DIV", "INC", "DEC"):
+                mn = mn[1:]
+            mn = mn.rstrip("P") if mn in ("MOVP", "ADDP", "SUBP", "INCP", "DECP") else mn
+            ok = self._validar(mn, args, i)
+            self.passos.append((i, mn, ok, bruta.strip()))
+        if not self.passos:
+            raise ErroIL("programa vazio")
+
+    def _validar(self, mn, args, i):
+        bits = ("X", "Y", "M", "S", "T", "C")
+        def bit(a, saida=False):
+            t = operando(a, i)
+            if t[0] not in bits:
+                raise ErroIL(f"linha {i}: {mn} precisa de um bit (X Y M S T C), veio '{a}'")
+            if saida and t[0] == "X":
+                raise ErroIL(f"linha {i}: X e entrada, nao pode ser saida")
+            return t
+        def valor(a):
+            t = operando(a, i)
+            if t[0] not in ("K", "D", "T", "C"):
+                raise ErroIL(f"linha {i}: valor invalido '{a}'")
+            return t
+        base = mn
+        for c in sorted(CMPS, key=len, reverse=True):
+            if mn.endswith(c) and mn[: -len(c)] in ("LD", "AND", "OR"):
+                if len(args) != 2:
+                    raise ErroIL(f"linha {i}: {mn} precisa de 2 operandos")
+                return ("cmp", mn[: -len(c)], c, valor(args[0]), valor(args[1]))
+        if base in ("LD", "LDI", "AND", "ANI", "OR", "ORI", "LDP", "LDF", "ANDP", "ANDF", "ORP", "ORF"):
+            if len(args) != 1:
+                raise ErroIL(f"linha {i}: {mn} precisa de 1 operando")
+            return (bit(args[0]),)
+        if base in ("ANB", "ORB", "MPS", "MRD", "MPP", "INV", "NOP", "END"):
+            return ()
+        if base == "OUT":
+            t = bit(args[0], True)
+            if t[0] in ("T", "C"):
+                if len(args) != 2:
+                    raise ErroIL(f"linha {i}: OUT {args[0]} precisa do valor (K ou D)")
+                return (t, valor(args[1]))
+            return (t,)
+        if base in ("SET", "RST", "PLS", "PLF"):
+            t = operando(args[0], i)
+            if base == "RST" and t[0] == "D":
+                return (t,)
+            return (bit(args[0], True),)
+        if base == "MOV":
+            return (valor(args[0]), self._destino(args[1], i))
+        if base in ("ADD", "SUB", "MUL", "DIV"):
+            return (valor(args[0]), valor(args[1]), self._destino(args[2], i))
+        if base in ("INC", "DEC"):
+            return (self._destino(args[0], i),)
+        if base == "ZRST":
+            a, b = operando(args[0], i), operando(args[1], i)
+            if a[0] != b[0]:
+                raise ErroIL(f"linha {i}: ZRST com tipos diferentes")
+            return (a, b)
+        raise ErroIL(f"linha {i}: instrucao nao suportada '{mn}'")
+
+    @staticmethod
+    def _destino(a, i):
+        t = operando(a, i)
+        if t[0] not in ("D", "C"):
+            raise ErroIL(f"linha {i}: destino deve ser D ou C, veio '{a}'")
+        return t
+
+    def dispositivos(self):
+        """Lista de operandos usados (para montar o painel)."""
+        usados = set()
+        def add(t):
+            if isinstance(t, tuple) and len(t) == 2 and isinstance(t[0], str):
+                usados.add(t)
+        for _, mn, args, _ in self.passos:
+            for a in args:
+                if isinstance(a, tuple):
+                    if len(a) == 2 and isinstance(a[0], str):
+                        add(a)
+                    else:
+                        for b in a:
+                            add(b)
+        return usados
+
+
+CONT = {"LD": ("ld", 0, None), "LDI": ("ld", 1, None), "AND": ("and", 0, None), "ANI": ("and", 1, None),
+        "OR": ("or", 0, None), "ORI": ("or", 1, None), "LDP": ("ld", 0, "P"), "LDF": ("ld", 0, "F"),
+        "ANDP": ("and", 0, "P"), "ANDF": ("and", 0, "F"), "ORP": ("or", 0, "P"), "ORF": ("or", 0, "F")}
+
+
+class Motor:
+    """Executa o programa ciclicamente sobre a Memoria."""
+
+    def __init__(self, mem):
+        self.mem = mem
+        self.prog = None
+        self.rodando = True
+        self.ultimo = []           # resultado logico por passo (para a tela)
+        self.prev_bits = {}        # para LDP/LDF/PLS
+        self.scan_ms = 0.0
+        self.lock = threading.RLock()
+
+    def carregar(self, prog):
+        with self.lock:
+            self.prog = prog
+            self.prev_bits = {}
+            self.ultimo = [0] * len(prog.passos)
+
+    def val(self, t):
+        tipo, n = t
+        if tipo == "K":
+            return n
+        if tipo == "D":
+            return self.mem.dget(n)
+        if tipo == "T":
+            return int(round(self.mem.tv[n] / Programa.base_timer(n)))
+        if tipo == "C":
+            return self.mem.cv[n]
+        return 0
+
+    def escreve(self, t, v):
+        if t[0] == "D":
+            self.mem.dput(t[1], v)
+        elif t[0] == "C":
+            self.mem.cv[t[1]] = int(v)
+
+    def ciclo(self, dt):
+        if not self.prog or not self.rodando:
+            return
+        m = self.mem
+        m.put("M", 8000, 1)
+        m.put("M", 8002, 1 if not hasattr(self, "_rodou") else 0)
+        self._rodou = True
+        acc = 0
+        pilha = []      # blocos LD (ANB/ORB)
+        mps = []
+        novo_prev = {}
+        res = self.ultimo
+        bordas_usadas = {}
+        for k, (lin, mn, args, _) in enumerate(self.prog.passos):
+            if mn == "END":
+                res[k] = acc
+                break
+            if args and args[0] == "cmp":
+                _, base, op, a, b = args
+                va, vb = self.val(a), self.val(b)
+                r = {"=": va == vb, "<>": va != vb, ">": va > vb, ">=": va >= vb, "<": va < vb, "<=": va <= vb}[op]
+                if base == "LD":
+                    pilha.append(acc); acc = r
+                elif base == "AND":
+                    acc = acc and r
+                else:
+                    acc = acc or r
+            elif mn in CONT:
+                tipo_c, neg, borda = CONT[mn]
+                v = m.get(*args[0])
+                if borda:
+                    ant = self.prev_bits.get(("E", k), v)
+                    novo_prev[("E", k)] = v
+                    v = (v and not ant) if borda == "P" else (ant and not v)
+                v = (not v) if neg else bool(v)
+                if tipo_c == "ld":
+                    pilha.append(acc); acc = v
+                elif tipo_c == "and":
+                    acc = acc and v
+                else:
+                    acc = acc or v
+            elif mn == "ANB":
+                acc = (pilha.pop() if pilha else 0) and acc
+            elif mn == "ORB":
+                acc = (pilha.pop() if pilha else 0) or acc
+            elif mn == "MPS":
+                mps.append(acc)
+            elif mn == "MRD":
+                acc = mps[-1] if mps else 0
+            elif mn == "MPP":
+                acc = mps.pop() if mps else 0
+            elif mn == "INV":
+                acc = not acc
+            elif mn == "OUT":
+                t = args[0]
+                if t[0] == "T":
+                    n = t[1]
+                    pre = self.val(args[1]) * Programa.base_timer(n)
+                    if acc:
+                        m.tv[n] = min(m.tv[n] + dt, pre)
+                    else:
+                        m.tv[n] = 0.0
+                    m.put("T", n, 1 if acc and m.tv[n] >= pre - 1e-9 else 0)
+                elif t[0] == "C":
+                    n = t[1]
+                    chave = ("C", n)
+                    ant = self.prev_bits.get(chave, 0)
+                    novo_prev[chave] = 1 if acc else 0
+                    if acc and not ant and m.cv[n] < self.val(args[1]):
+                        m.cv[n] += 1
+                    m.put("C", n, 1 if m.cv[n] >= self.val(args[1]) else 0)
+                else:
+                    m.put(t[0], t[1], acc)
+            elif mn in ("SET", "RST"):
+                if acc:
+                    t = args[0]
+                    if mn == "RST" and t[0] == "T":
+                        m.tv[t[1]] = 0.0; m.put("T", t[1], 0)
+                    elif mn == "RST" and t[0] == "C":
+                        m.cv[t[1]] = 0; m.put("C", t[1], 0)
+                    elif mn == "RST" and t[0] == "D":
+                        m.dput(t[1], 0)
+                    else:
+                        m.put(t[0], t[1], mn == "SET")
+            elif mn in ("PLS", "PLF"):
+                chave = ("P", k)
+                ant = self.prev_bits.get(chave, 0)
+                novo_prev[chave] = 1 if acc else 0
+                pulso = (acc and not ant) if mn == "PLS" else (ant and not acc)
+                m.put(args[0][0], args[0][1], pulso)
+            elif mn == "MOV":
+                if acc:
+                    self.escreve(args[1], self.val(args[0]))
+            elif mn in ("ADD", "SUB", "MUL", "DIV"):
+                if acc:
+                    a, b = self.val(args[0]), self.val(args[1])
+                    r = {"ADD": a + b, "SUB": a - b, "MUL": a * b, "DIV": (a // b) if b else 0}[mn]
+                    self.escreve(args[2], r)
+            elif mn in ("INC", "DEC"):
+                if acc:
+                    self.escreve(args[0], self.val(args[0]) + (1 if mn == "INC" else -1))
+            elif mn == "ZRST":
+                if acc:
+                    (ta, a), (_, b) = args
+                    for n in range(a, b + 1):
+                        if ta == "D":
+                            m.dput(n, 0)
+                        elif ta == "T":
+                            m.tv[n] = 0.0; m.put("T", n, 0)
+                        elif ta == "C":
+                            m.cv[n] = 0; m.put("C", n, 0)
+                        else:
+                            m.put(ta, n, 0)
+            res[k] = 1 if acc else 0
+        self.prev_bits.update(novo_prev)
+
+
+# =================================================================== Modbus
+def crc16(data):
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return struct.pack("<H", crc)
+
+
+class Servidor:
+    def __init__(self, mem, ao_evento):
+        self.mem = mem
+        self.evento = ao_evento
+        self.estacao = 1
+        self.qualquer_id = True
+        self.clientes = {}       # (ip,porta,proto) -> mensagens
+        self.socks = []
+
+    def pdu(self, p):
+        fc = p[0]
+        m = self.mem
+        try:
+            with m.lock:
+                if fc in (1, 2):
+                    a, q = struct.unpack(">HH", p[1:5])
+                    if not 1 <= q <= 2000 or a + q > MEM:
+                        return bytes([fc | 0x80, 3])
+                    out = bytearray((q + 7) // 8)
+                    for i in range(q):
+                        if m.mb_bit(a + i):
+                            out[i // 8] |= 1 << (i % 8)
+                    return bytes([fc, len(out)]) + bytes(out)
+                if fc in (3, 4):
+                    a, q = struct.unpack(">HH", p[1:5])
+                    if not 1 <= q <= 125 or a + q > MEM:
+                        return bytes([fc | 0x80, 3])
+                    return bytes([fc, 2 * q]) + b"".join(struct.pack(">H", m.mb_reg(a + i)) for i in range(q))
+                if fc == 5:
+                    a, v = struct.unpack(">HH", p[1:5]); m.mb_set_bit(a, v == 0xFF00); return p[:5]
+                if fc == 6:
+                    a, v = struct.unpack(">HH", p[1:5]); m.mb_set_reg(a, v); return p[:5]
+                if fc == 15:
+                    a, q, _ = struct.unpack(">HHB", p[1:6])
+                    for i in range(q):
+                        m.mb_set_bit(a + i, (p[6 + i // 8] >> (i % 8)) & 1)
+                    return p[:5]
+                if fc == 16:
+                    a, q, _ = struct.unpack(">HHB", p[1:6])
+                    for i in range(q):
+                        m.mb_set_reg(a + i, struct.unpack(">H", p[6 + 2 * i:8 + 2 * i])[0])
+                    return p[:5]
+        except (struct.error, IndexError):
+            return bytes([fc | 0x80, 3])
+        return bytes([fc | 0x80, 1])
+
+    def aceita(self, uid):
+        return self.qualquer_id or uid == self.estacao or uid == 0
+
+    @staticmethod
+    def _recv(c, n):
+        b = b""
+        while len(b) < n:
+            x = c.recv(n - len(b))
+            if not x:
+                raise ConnectionError
+            b += x
+        return b
+
+    def cli_tcp(self, c, a):
+        k = (a[0], a[1], "TCP")
+        self.clientes[k] = 0
+        self.evento(f"IHM conectada (Modbus TCP) {a[0]}:{a[1]}")
+        try:
+            while True:
+                tid, pid, ln, uid = struct.unpack(">HHHB", self._recv(c, 7))
+                p = self._recv(c, ln - 1)
+                if not self.aceita(uid):
+                    continue
+                r = self.pdu(p)
+                self.clientes[k] += 1
+                c.sendall(struct.pack(">HHHB", tid, pid, len(r) + 1, uid) + r)
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            c.close(); self.clientes.pop(k, None)
+            self.evento(f"IHM desconectada {a[0]}:{a[1]}")
+
+    def cli_rtu(self, c, a):
+        k = (a[0], a[1], "RTU")
+        self.clientes[k] = 0
+        self.evento(f"IHM conectada (RTU sobre TCP) {a[0]}:{a[1]}")
+        try:
+            while True:
+                h = self._recv(c, 2)
+                uid, fc = h
+                if fc in (1, 2, 3, 4, 5, 6):
+                    resto = self._recv(c, 6)
+                elif fc in (15, 16):
+                    x = self._recv(c, 5); resto = x + self._recv(c, x[4] + 2)
+                else:
+                    continue
+                f = h + resto
+                if crc16(f[:-2]) != f[-2:] or not self.aceita(uid):
+                    continue
+                r = bytes([uid]) + self.pdu(f[1:-2])
+                self.clientes[k] += 1
+                c.sendall(r + crc16(r))
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            c.close(); self.clientes.pop(k, None)
+            self.evento(f"IHM desconectada {a[0]}:{a[1]}")
+
+    def ouvir(self, porta, alvo):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", porta))
+        s.listen(16)
+        self.socks.append(s)
+        def loop():
+            while True:
+                try:
+                    c, a = s.accept()
+                except OSError:
+                    return
+                threading.Thread(target=alvo, args=(c, a), daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+
+    def iniciar(self, p_tcp, p_rtu):
+        erros = []
+        for p, alvo, nome in ((p_tcp, self.cli_tcp, "TCP"), (p_rtu, self.cli_rtu, "RTU")):
+            try:
+                self.ouvir(p, alvo)
+            except OSError:
+                erros.append(f"porta {p} ({nome}) ocupada")
+        return erros
+
+
+# =================================================================== interface
+EXEMPLO = """; Processo de mistura - TPW04 (exemplo)
+; X0 S2 partida NF | X1 S3 parada NF | X2 S4 nivel max | X3 S5 nivel min
+LD M8000
+MOV K119 D8120
+; ---- linha 0006
+LD X001
+ANI M1
+MPS
+LDI X000
+OR Y000
+OR Y001
+OR Y002
+OR T2
+ANB
+MPS
+ANI T1
+OUT Y000
+MRD
+ANI T2
+OUT Y001
+MRD
+ANI X002
+ANI M0
+OUT Y002
+MRD
+OUT T1 K100
+MPP
+OUT T2 K150
+MPP
+AND T2
+LD X002
+OR M0
+ANB
+ANI M1
+OUT M0
+; ---- linha 0039
+LD X001
+AND M0
+MPS
+LDI X003
+OR Y003
+ANB
+ANI T3
+OUT Y003
+MRD
+OUT T3 K100
+MRD
+AND T3
+ANI Y003
+ANI M1
+OUT Y004
+MPP
+LD Y004
+AND X003
+OR M1
+ANB
+OUT M1
+END
+"""
+
+FUNDO, PAINEL, TXT, CINZA, VERDE = "#111827", "#1f2937", "#e5e7eb", "#4b5563", "#22c55e"
+
+
+def nome_dev(t):
+    tp, n = t
+    if tp in "XY":
+        return f"{tp}{oct(n)[2:].zfill(3)}"
+    return f"{tp}{n}"
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("CLP Virtual - importa IL e testa IHMs")
+        root.configure(bg=FUNDO)
+        self.mem = Memoria()
+        self.motor = Motor(self.mem)
+        self.eventos = []
+        self.serv = Servidor(self.mem, lambda s: self.eventos.append(time.strftime("%H:%M:%S ") + s))
+        self.cfg_x = {}     # n -> {"nf":bool, "modo":"botao"/"chave"}
+        self.arquivo = None
+
+        st = ttk.Style()
+        st.theme_use("default")
+        st.configure("TNotebook", background=FUNDO, borderwidth=0)
+        st.configure("TNotebook.Tab", background=PAINEL, foreground=TXT, padding=(14, 5))
+        st.map("TNotebook.Tab", background=[("selected", "#374151")])
+        st.configure("Treeview", background="#0b1220", fieldbackground="#0b1220", foreground=TXT, rowheight=20)
+
+        topo = tk.Frame(root, bg=FUNDO)
+        topo.pack(fill="x", padx=10, pady=(10, 4))
+        self.lbl_estado = tk.Label(topo, text="", bg=FUNDO, fg=TXT, font=("Segoe UI", 11, "bold"))
+        self.lbl_estado.pack(side="left")
+        for txt, cmd, cor in (("■ STOP", self.stop, "#b91c1c"), ("▶ RUN", self.run, "#15803d"),
+                              ("⟲ Reset memória", self.reset, "#475569")):
+            tk.Button(topo, text=txt, command=cmd, bg=cor, fg="white", relief="flat",
+                      font=("Segoe UI", 9, "bold"), padx=10).pack(side="right", padx=3)
+
+        nb = ttk.Notebook(root)
+        nb.pack(fill="both", expand=True, padx=10, pady=4)
+        self.t_prog = tk.Frame(nb, bg=FUNDO)
+        self.t_es = tk.Frame(nb, bg=FUNDO)
+        self.t_vivo = tk.Frame(nb, bg=FUNDO)
+        self.t_com = tk.Frame(nb, bg=FUNDO)
+        nb.add(self.t_prog, text="Programa (IL)")
+        nb.add(self.t_es, text="Entradas / Saídas")
+        nb.add(self.t_vivo, text="Lista ao vivo")
+        nb.add(self.t_com, text="Comunicação / Mapa")
+
+        self.montar_programa()
+        self.montar_com()
+        self.montar_vivo()
+
+        self.log = tk.Text(root, height=6, bg=PAINEL, fg=TXT, relief="flat", font=("Consolas", 9))
+        self.log.pack(fill="x", padx=10, pady=(4, 10))
+        self.n_ev = 0
+
+        self.aplicar_programa(EXEMPLO, aviso=False)
+        for n in (0, 1):
+            self.cfg_x[n] = {"nf": True, "modo": "botao"}
+        self.montar_es()
+        self.reset()
+        erros = self.serv.iniciar(self.p_tcp.get(), self.p_rtu.get())
+        for e in erros:
+            self.eventos.append("ERRO: " + e + " - feche o outro programa ou mude a porta")
+        if not erros:
+            self.eventos.append(f"Ouvindo Modbus TCP :{self.p_tcp.get()} e RTU sobre TCP :{self.p_rtu.get()}")
+        threading.Thread(target=self.loop_plc, daemon=True).start()
+        self.atualizar()
+
+    # ------------------------------------------------ abas
+    def montar_programa(self):
+        f = self.t_prog
+        bar = tk.Frame(f, bg=FUNDO)
+        bar.pack(fill="x", pady=4)
+        for txt, cmd in (("Abrir .txt/.il", self.abrir), ("Salvar", self.salvar),
+                         ("Aplicar programa", lambda: self.aplicar_programa(self.ed.get("1.0", "end"))),
+                         ("Abrir projeto .json", self.abrir_proj), ("Salvar projeto .json", self.salvar_proj)):
+            tk.Button(bar, text=txt, command=cmd, bg="#1e3a5f", fg="white", relief="flat",
+                      font=("Segoe UI", 9, "bold"), padx=8).pack(side="left", padx=3)
+        tk.Label(bar, text="Cole a lista de instruções (modo IL do PCLink) e clique Aplicar",
+                 bg=FUNDO, fg="#9ca3af", font=("Segoe UI", 9)).pack(side="left", padx=10)
+        self.ed = tk.Text(f, bg="#0b1220", fg="#e2e8f0", insertbackground="white", relief="flat",
+                          font=("Consolas", 11), undo=True, width=90, height=26)
+        self.ed.pack(fill="both", expand=True)
+        self.lbl_err = tk.Label(f, text="", bg=FUNDO, fg="#f87171", font=("Segoe UI", 10, "bold"), anchor="w")
+        self.lbl_err.pack(fill="x")
+
+    def montar_com(self):
+        f = self.t_com
+        g = tk.Frame(f, bg=FUNDO)
+        g.pack(anchor="nw", padx=10, pady=10)
+        self.p_tcp = tk.IntVar(value=502)
+        self.p_rtu = tk.IntVar(value=503)
+        self.est = tk.IntVar(value=1)
+        self.qq = tk.BooleanVar(value=True)
+        self.preset = tk.StringVar(value=list(PRESETS)[0])
+        lin = 0
+        def lab(t):
+            nonlocal lin
+            tk.Label(g, text=t, bg=FUNDO, fg=TXT, font=("Segoe UI", 10)).grid(row=lin, column=0, sticky="w", pady=3)
+        lab("Porta Modbus TCP"); tk.Entry(g, textvariable=self.p_tcp, width=8).grid(row=lin, column=1, sticky="w"); lin += 1
+        lab("Porta RTU sobre TCP"); tk.Entry(g, textvariable=self.p_rtu, width=8).grid(row=lin, column=1, sticky="w"); lin += 1
+        tk.Label(g, text="(portas mudam só ao reabrir; para 2 CLPs, abra 2 cópias com portas diferentes)",
+                 bg=FUNDO, fg="#9ca3af", font=("Segoe UI", 8)).grid(row=lin, column=0, columnspan=3, sticky="w"); lin += 1
+        lab("Estação (ID)"); tk.Entry(g, textvariable=self.est, width=8).grid(row=lin, column=1, sticky="w")
+        tk.Checkbutton(g, text="responder a qualquer ID", variable=self.qq, bg=FUNDO, fg=TXT,
+                       selectcolor=FUNDO, activebackground=FUNDO).grid(row=lin, column=2, sticky="w"); lin += 1
+        lab("Mapa de endereços")
+        cb = ttk.Combobox(g, textvariable=self.preset, values=list(PRESETS) + ["Personalizado (JSON abaixo)"],
+                          width=48, state="readonly")
+        cb.grid(row=lin, column=1, columnspan=2, sticky="w"); lin += 1
+        cb.bind("<<ComboboxSelected>>", lambda e: self.preset_sel())
+        self.ed_map = tk.Text(g, height=12, width=80, bg="#0b1220", fg="#e2e8f0", insertbackground="white",
+                              font=("Consolas", 10), relief="flat")
+        self.ed_map.grid(row=lin, column=0, columnspan=3, pady=6); lin += 1
+        tk.Button(g, text="Aplicar comunicação e mapa", command=self.aplicar_com, bg="#1e3a5f", fg="white",
+                  relief="flat", font=("Segoe UI", 9, "bold")).grid(row=lin, column=0, sticky="w"); lin += 1
+        tk.Label(g, text="coils/regs: endereço de protocolo (base 0) do primeiro ponto de cada tipo.  offset 1 = soma 1 "
+                         "(driver que conta a partir de 1).  octal_xy: X/Y numerados em octal.",
+                 bg=FUNDO, fg="#9ca3af", font=("Segoe UI", 8), wraplength=640, justify="left").grid(
+            row=lin, column=0, columnspan=3, sticky="w"); lin += 1
+        tk.Label(g, text="IHMs conectadas", bg=FUNDO, fg="#60a5fa", font=("Segoe UI", 10, "bold")).grid(
+            row=lin, column=0, sticky="w", pady=(12, 2)); lin += 1
+        self.lbl_cli = tk.Label(g, text="", bg=FUNDO, fg=TXT, font=("Consolas", 10), justify="left")
+        self.lbl_cli.grid(row=lin, column=0, columnspan=3, sticky="w")
+        self.preset_sel()
+
+    def preset_sel(self):
+        p = PRESETS.get(self.preset.get())
+        if p:
+            self.ed_map.delete("1.0", "end")
+            self.ed_map.insert("1.0", json.dumps(p, indent=1))
+            self.aplicar_com(silencioso=True)
+
+    def aplicar_com(self, silencioso=False):
+        try:
+            m = json.loads(self.ed_map.get("1.0", "end"))
+            assert {"coils", "regs", "octal_xy", "offset"} <= set(m)
+        except Exception as e:
+            messagebox.showerror("Mapa", f"JSON do mapa inválido: {e}")
+            return
+        with self.mem.lock:
+            self.mem.mapa = m
+        self.serv.estacao = self.est.get()
+        self.serv.qualquer_id = self.qq.get()
+        if not silencioso:
+            self.eventos.append("Comunicação/mapa aplicados")
+
+    def montar_vivo(self):
+        f = self.t_vivo
+        self.tv = ttk.Treeview(f, columns=("lin", "instr"), show="headings", height=28)
+        self.tv.heading("lin", text="Linha"); self.tv.heading("instr", text="Instrução (verde = resultado lógico 1)")
+        self.tv.column("lin", width=60, anchor="e"); self.tv.column("instr", width=600)
+        self.tv.tag_configure("on", background="#14532d", foreground="#bbf7d0")
+        self.tv.tag_configure("off", background="#0b1220", foreground=TXT)
+        sb = ttk.Scrollbar(f, orient="vertical", command=self.tv.yview)
+        self.tv.configure(yscrollcommand=sb.set)
+        self.tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+    def montar_es(self):
+        for w in self.t_es.winfo_children():
+            w.destroy()
+        devs = self.motor.prog.dispositivos() if self.motor.prog else set()
+        xs = sorted(n for t, n in devs if t == "X")
+        outs = sorted((t, n) for t, n in devs if t in ("Y", "M", "S") and not (t == "M" and n >= 8000))
+        ts = sorted(n for t, n in devs if t == "T")
+        cs = sorted(n for t, n in devs if t == "C")
+        ds = sorted(n for t, n in devs if t == "D")
+
+        col = tk.Frame(self.t_es, bg=PAINEL); col.pack(side="left", fill="y", padx=6, pady=6)
+        tk.Label(col, text="ENTRADAS", bg=PAINEL, fg="#60a5fa", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, columnspan=4, pady=4)
+        self.w_x = {}
+        for i, n in enumerate(xs, 1):
+            c = self.cfg_x.setdefault(n, {"nf": False, "modo": "chave"})
+            b = tk.Button(col, text=nome_dev(("X", n)), width=9, relief="flat", fg="white", bg=CINZA,
+                          font=("Consolas", 10, "bold"))
+            b.grid(row=i, column=0, padx=6, pady=2)
+            b.bind("<ButtonPress-1>", lambda e, n=n: self.x_press(n, True))
+            b.bind("<ButtonRelease-1>", lambda e, n=n: self.x_press(n, False))
+            vnf = tk.BooleanVar(value=c["nf"]); vmo = tk.StringVar(value=c["modo"])
+            tk.Checkbutton(col, text="NF", variable=vnf, bg=PAINEL, fg=TXT, selectcolor=FUNDO, activebackground=PAINEL,
+                           command=lambda n=n, v=vnf: self.cfg_nf(n, v.get())).grid(row=i, column=1)
+            ttk.Combobox(col, textvariable=vmo, values=("botao", "chave"), width=6, state="readonly").grid(row=i, column=2)
+            vmo.trace_add("write", lambda *_, n=n, v=vmo: self.cfg_x[n].__setitem__("modo", v.get()))
+            self.w_x[n] = b
+        tk.Label(col, text="verde = atuado\nNF: repouso = 1, atuado = 0", bg=PAINEL, fg="#9ca3af",
+                 font=("Segoe UI", 8)).grid(row=len(xs) + 1, column=0, columnspan=3, pady=6)
+
+        col2 = tk.Frame(self.t_es, bg=PAINEL); col2.pack(side="left", fill="y", padx=6, pady=6)
+        tk.Label(col2, text="SAÍDAS / MEMÓRIAS", bg=PAINEL, fg="#60a5fa", font=("Segoe UI", 9, "bold")).pack(pady=4)
+        self.w_o = {}
+        for t in outs:
+            r = tk.Frame(col2, bg=PAINEL); r.pack(anchor="w", padx=8)
+            c = tk.Canvas(r, width=18, height=18, bg=PAINEL, highlightthickness=0); c.pack(side="left")
+            o = c.create_oval(2, 2, 16, 16, fill=CINZA, outline="")
+            tk.Label(r, text=nome_dev(t), bg=PAINEL, fg=TXT, font=("Consolas", 10)).pack(side="left", padx=4)
+            self.w_o[t] = (c, o)
+
+        col3 = tk.Frame(self.t_es, bg=PAINEL); col3.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        tk.Label(col3, text="TEMPORIZADORES / CONTADORES / REGISTRADORES", bg=PAINEL, fg="#60a5fa",
+                 font=("Segoe UI", 9, "bold")).pack(pady=4)
+        self.w_t = {}
+        for n in ts:
+            self.w_t[("T", n)] = tk.Label(col3, text="", bg=PAINEL, fg=TXT, font=("Consolas", 10), anchor="w")
+            self.w_t[("T", n)].pack(fill="x", padx=8)
+        for n in cs:
+            self.w_t[("C", n)] = tk.Label(col3, text="", bg=PAINEL, fg=TXT, font=("Consolas", 10), anchor="w")
+            self.w_t[("C", n)].pack(fill="x", padx=8)
+        for n in ds:
+            self.w_t[("D", n)] = tk.Label(col3, text="", bg=PAINEL, fg=TXT, font=("Consolas", 10), anchor="w")
+            self.w_t[("D", n)].pack(fill="x", padx=8)
+
+    # ------------------------------------------------ entradas
+    def cfg_nf(self, n, nf):
+        self.cfg_x[n]["nf"] = nf
+        with self.mem.lock:
+            self.mem.put("X", n, 1 if nf else 0)
+
+    def x_press(self, n, apertou):
+        c = self.cfg_x[n]
+        with self.mem.lock:
+            if c["modo"] == "botao":
+                atuado = apertou
+                self.mem.put("X", n, (not atuado) if c["nf"] else atuado)
+            elif apertou:
+                self.mem.put("X", n, not self.mem.get("X", n))
+
+    # ------------------------------------------------ programa
+    def aplicar_programa(self, texto, aviso=True):
+        try:
+            p = Programa(texto)
+        except ErroIL as e:
+            self.lbl_err.configure(text="Erro: " + str(e))
+            return False
+        self.motor.carregar(p)
+        self.ed.delete("1.0", "end")
+        self.ed.insert("1.0", texto.rstrip() + "\n")
+        self.lbl_err.configure(text=f"Programa carregado: {len(p.passos)} instruções", fg="#4ade80")
+        self.tv.delete(*self.tv.get_children())
+        for k, (lin, mn, args, orig) in enumerate(p.passos):
+            self.tv.insert("", "end", iid=str(k), values=(lin, orig), tags=("off",))
+        if aviso:
+            self.montar_es()
+            self.reset()
+            self.eventos.append("Programa aplicado")
+        return True
+
+    def abrir(self):
+        f = filedialog.askopenfilename(filetypes=[("Lista de instruções", "*.txt *.il *.csv"), ("Todos", "*.*")])
+        if f:
+            with open(f, encoding="utf-8", errors="replace") as h:
+                self.aplicar_programa(h.read())
+            self.arquivo = f
+
+    def salvar(self):
+        f = filedialog.asksaveasfilename(defaultextension=".txt", filetypes=[("Lista de instruções", "*.txt")])
+        if f:
+            with open(f, "w", encoding="utf-8") as h:
+                h.write(self.ed.get("1.0", "end"))
+
+    def salvar_proj(self):
+        f = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Projeto CLP virtual", "*.json")])
+        if not f:
+            return
+        d = {"programa": self.ed.get("1.0", "end"), "mapa": json.loads(self.ed_map.get("1.0", "end")),
+             "estacao": self.est.get(), "qualquer_id": self.qq.get(),
+             "entradas": {str(k): v for k, v in self.cfg_x.items()}}
+        with open(f, "w", encoding="utf-8") as h:
+            json.dump(d, h, indent=1, ensure_ascii=False)
+        self.eventos.append("Projeto salvo: " + os.path.basename(f))
+
+    def abrir_proj(self):
+        f = filedialog.askopenfilename(filetypes=[("Projeto CLP virtual", "*.json")])
+        if not f:
+            return
+        with open(f, encoding="utf-8") as h:
+            d = json.load(h)
+        self.cfg_x = {int(k): v for k, v in d.get("entradas", {}).items()}
+        self.ed_map.delete("1.0", "end"); self.ed_map.insert("1.0", json.dumps(d["mapa"], indent=1))
+        self.preset.set("Personalizado (JSON abaixo)")
+        self.est.set(d.get("estacao", 1)); self.qq.set(d.get("qualquer_id", True))
+        self.aplicar_com(silencioso=True)
+        self.aplicar_programa(d["programa"])
+
+    # ------------------------------------------------ execucao
+    def run(self):
+        self.motor.rodando = True; self.eventos.append("RUN")
+
+    def stop(self):
+        self.motor.rodando = False
+        with self.mem.lock:
+            for n in range(256):
+                self.mem.put("Y", n, 0)
+        self.eventos.append("STOP (saídas desligadas)")
+
+    def reset(self):
+        with self.mem.lock:
+            for k in self.mem.b:
+                self.mem.b[k][:] = bytes(len(self.mem.b[k]))
+            self.mem.sm[:] = bytes(512)
+            self.mem.d = [0] * 8512
+            self.mem.tv = [0.0] * 256
+            self.mem.cv = [0] * 256
+            for n, c in self.cfg_x.items():
+                if c.get("nf"):
+                    self.mem.put("X", n, 1)
+            if hasattr(self.motor, "_rodou"):
+                del self.motor._rodou
+            self.motor.prev_bits = {}
+
+    def loop_plc(self):
+        ult = time.perf_counter()
+        while True:
+            ag = time.perf_counter()
+            with self.mem.lock, self.motor.lock:
+                self.motor.ciclo(ag - ult)
+            self.motor.scan_ms = (time.perf_counter() - ag) * 1000
+            ult = ag
+            time.sleep(0.005)
+
+    def atualizar(self):
+        m = self.mem
+        with m.lock:
+            for n, b in getattr(self, "w_x", {}).items():
+                c = self.cfg_x.get(n, {})
+                v = m.get("X", n)
+                at = (not v) if c.get("nf") else v
+                b.configure(bg=VERDE if at else CINZA, activebackground=VERDE if at else CINZA)
+            for t, (c, o) in getattr(self, "w_o", {}).items():
+                c.itemconfigure(o, fill=VERDE if m.get(*t) else CINZA)
+            for t, lb in getattr(self, "w_t", {}).items():
+                if t[0] == "T":
+                    lb.configure(text=f"T{t[1]:<4} {m.tv[t[1]]:6.1f} s   {'OK' if m.get('T', t[1]) else ''}")
+                elif t[0] == "C":
+                    lb.configure(text=f"C{t[1]:<4} {m.cv[t[1]]:6d}     {'OK' if m.get('C', t[1]) else ''}")
+                else:
+                    lb.configure(text=f"D{t[1]:<5} {m.d[t[1]]:6d}")
+            res = list(self.motor.ultimo)
+        for k, v in enumerate(res):
+            if self.tv.exists(str(k)):
+                self.tv.item(str(k), tags=("on" if v else "off",))
+        cli = self.serv.clientes
+        self.lbl_cli.configure(text="\n".join(f"{p:<4} {ip}:{po}   mensagens: {n}" for (ip, po, p), n in cli.items())
+                               or "nenhuma")
+        est = "RUN" if self.motor.rodando else "STOP"
+        self.lbl_estado.configure(text=f"● {est}   IHMs: {len(cli)}   varredura: {self.motor.scan_ms:.2f} ms",
+                                  fg="#4ade80" if self.motor.rodando else "#f87171")
+        while self.n_ev < len(self.eventos):
+            self.log.insert("end", self.eventos[self.n_ev] + "\n"); self.log.see("end"); self.n_ev += 1
+        self.root.after(100, self.atualizar)
+
+
+def main():
+    root = tk.Tk()
+    root.geometry("980x760")
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

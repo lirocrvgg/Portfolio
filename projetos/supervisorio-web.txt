@@ -1,0 +1,652 @@
+"""
+SCADA WEB - Processo de Mistura (TPW04)
+
+Supervisorio web no estilo SCADA-LTS:
+  - Este programa faz a ponte: le e escreve no CLP via Modbus TCP e serve
+    uma pagina web com o sinotico (bombas, reservatorio, misturador, valvula).
+  - Abra no navegador: http://localhost:8080
+    (outros PCs/celulares na mesma rede: http://IP-DESTE-PC:8080)
+
+Funciona junto com o TPW04 virtual e a IHM do EasyBuilder ao mesmo tempo.
+
+Uso:
+  1. Abra o TPW04 virtual.
+  2. Rode este arquivo (duplo clique ou: python scada_web_tpw04.py).
+     O navegador abre sozinho.
+  3. Rode a IHM em Online Simulation, se quiser os tres juntos.
+
+So Python 3 padrao, sem instalar nada.
+"""
+
+import csv
+import io
+import json
+import socket
+import struct
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# ================= CONFIGURACAO DA COMUNICACAO =================
+# MODO = "TCP"        -> Modbus TCP          (TPW04 virtual, porta 502)
+# MODO = "RTU_TCP"    -> Modbus RTU sobre TCP (TPW04 virtual, porta 503)
+# MODO = "RTU_SERIAL" -> Modbus RTU serial    (TPW04 REAL via USB-RS485 ou cabo da porta PG)
+#                        precisa do pyserial:  pip install pyserial
+MODO = "TCP"
+CLP_HOST = "127.0.0.1"
+CLP_PORT = 502            # 502 para TCP, 503 para RTU_TCP
+SERIAL_PORTA = "COM5"     # veja no Gerenciador de Dispositivos
+SERIAL_BAUD = 9600        # RS-485 interna: 9600 8E1 (D8120 = K119)
+SERIAL_PARIDADE = "E"     # porta PG de fabrica: 19200, "N", stop 2 (D8321 = H89)
+SERIAL_STOP = 1
+UNIT = 1                  # numero da estacao do CLP
+# ===============================================================
+WEB_PORT = 8080
+POLL_S = 0.2
+
+NOMES = ["Bomba 1", "Bomba 2", "Bomba 3", "Misturador", "Valvula de descarga",
+         "M0 etapa mistura", "M1 fim de ciclo", "S2 Partida (NF)", "S3 Parada (NF)",
+         "S4 Nivel max", "S5 Nivel min"]
+
+
+# ------------------------------------------------------------- Modbus cliente
+def crc16(data):
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return struct.pack("<H", crc)
+
+
+class Modbus:
+    """Cliente Modbus: TCP, RTU sobre TCP ou RTU serial (conforme MODO)."""
+
+    def __init__(self):
+        self.sock, self.ser, self.tid = None, None, 0
+        self.lock = threading.Lock()
+
+    def descricao(self):
+        if MODO == "RTU_SERIAL":
+            return f"RTU {SERIAL_PORTA} {SERIAL_BAUD} 8{SERIAL_PARIDADE}{SERIAL_STOP} / ID {UNIT}"
+        return f"{'RTU/TCP' if MODO == 'RTU_TCP' else 'TCP'} {CLP_HOST}:{CLP_PORT} / ID {UNIT}"
+
+    def conectar(self):
+        self.fechar()
+        if MODO == "RTU_SERIAL":
+            import serial  # pip install pyserial
+            self.ser = serial.Serial(SERIAL_PORTA, SERIAL_BAUD, bytesize=8,
+                                     parity=SERIAL_PARIDADE, stopbits=SERIAL_STOP, timeout=0.5)
+        else:
+            self.sock = socket.create_connection((CLP_HOST, CLP_PORT), timeout=1.0)
+            self.sock.settimeout(1.0)
+
+    def fechar(self):
+        for c in (self.sock, self.ser):
+            if c:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        self.sock = self.ser = None
+
+    def _recv(self, n):
+        buf = b""
+        while len(buf) < n:
+            if self.ser:
+                c = self.ser.read(n - len(buf))
+                if not c:
+                    raise ConnectionError("timeout serial")
+            else:
+                c = self.sock.recv(n - len(buf))
+                if not c:
+                    raise ConnectionError
+            buf += c
+        return buf
+
+    def _send(self, data):
+        if self.ser:
+            self.ser.reset_input_buffer()
+            self.ser.write(data)
+        else:
+            self.sock.sendall(data)
+
+    def _req(self, pdu):
+        with self.lock:
+            if self.sock is None and self.ser is None:
+                raise ConnectionError
+            if MODO == "TCP":
+                self.tid = (self.tid + 1) & 0xFFFF
+                self._send(struct.pack(">HHHB", self.tid, 0, len(pdu) + 1, UNIT) + pdu)
+                ln = struct.unpack(">HHHB", self._recv(7))[2]
+                r = self._recv(ln - 1)
+            else:  # RTU (serial ou sobre TCP)
+                frame = bytes([UNIT]) + pdu
+                self._send(frame + crc16(frame))
+                head = self._recv(2)
+                fc = head[1]
+                if fc & 0x80:
+                    rest = self._recv(3)
+                elif fc in (1, 2, 3, 4):
+                    n = self._recv(1)
+                    rest = n + self._recv(n[0] + 2)
+                else:
+                    rest = self._recv(6)
+                full = head + rest
+                if crc16(full[:-2]) != full[-2:]:
+                    raise IOError("CRC invalido")
+                r = full[1:-2]
+            if r[0] & 0x80:
+                raise IOError(f"excecao Modbus {r[1]}")
+            return r
+
+    def ler_bits(self, end, qtd):
+        r = self._req(struct.pack(">BHH", 1, end, qtd))
+        v = int.from_bytes(r[2:], "little")
+        return [(v >> i) & 1 for i in range(qtd)]
+
+    def ler_regs(self, end, qtd):
+        r = self._req(struct.pack(">BHH", 3, end, qtd))
+        return list(struct.unpack(f">{qtd}H", r[2:]))
+
+    def escrever_bit(self, end, val):
+        self._req(struct.pack(">BHH", 5, end, 0xFF00 if val else 0))
+
+
+# ------------------------------------------------------------- estado / ponte
+class Ponte:
+    def __init__(self):
+        self.mb = Modbus()
+        self.lock = threading.Lock()
+        self.online = False
+        self.offset = 0
+        self.simular = False   # padrao: so le o CLP, nao escreve nada (marque "Simular processo" para escrever S4/S5)
+        self.x, self.y, self.m, self.t = [0] * 4, [0] * 5, [0] * 2, [0, 0, 0]
+        self.nivel = 0.0
+        self.eventos = []
+        self.alarmes = {}
+        self.hist = []       # (t, nivel) ultimos 120 s
+        self.registro = []   # historico completo para CSV (1 por segundo)
+        self.fila = []
+        self.prev = None
+        self._ult_reg = 0
+        self.msgs = 0
+        self.lat_ms = 0.0
+        self.bateladas = 0
+        self.ciclo_ini = None
+        self.ult_ciclo = 0.0
+        self.etapa_ant, self.etapa_ini = None, time.time()
+        self.horas = [0.0] * 5          # tempo ligado (s) por saida Y0..Y4
+        self.partidas = [0] * 5         # quantas vezes ligou
+        self.hist_al = []               # alarmes: {hora, txt, ativo, rec}
+        self.t_ini = time.time()
+        self._ult_t = time.time()
+        self.evento("SCADA iniciado")
+
+    def ex(self, n):
+        return self.offset + n
+
+    def ey(self, n):
+        return 0x0100 + self.offset + n
+
+    def em(self, n):
+        return 0x0200 + self.offset + n
+
+    def et(self, n):
+        return 0x4000 + self.offset + n
+
+    def evento(self, txt, tipo="info"):
+        self.eventos.append({"hora": time.strftime("%H:%M:%S"), "txt": txt, "tipo": tipo})
+        self.eventos = self.eventos[-200:]
+
+    def pulso(self, n):
+        # X0/X1 sao botoes NF: apertar = 0 por 0,4 s, depois volta a 1
+        if n == 0:   # S2 partida: botao NA (0 -> 1 -> 0)
+            self.fila.append((n, 1))
+            threading.Timer(0.4, lambda: self.fila.append((n, 0))).start()
+        else:        # S3 parada: botao NF (1 -> 0 -> 1)
+            self.fila.append((n, 0))
+            threading.Timer(0.4, lambda: self.fila.append((n, 1))).start()
+
+    def loop(self):
+        ultimo = time.perf_counter()
+        while True:
+            agora = time.perf_counter()
+            dt, ultimo = agora - ultimo, agora
+            try:
+                if not self.online:
+                    self.mb.conectar()
+                    self.online = True
+                    self.evento("Conectado ao CLP (%s)" % self.mb.descricao())
+                while self.fila:
+                    n, v = self.fila.pop(0)
+                    self.mb.escrever_bit(self.ex(n), v)
+                t0 = time.perf_counter()
+                x = self.mb.ler_bits(self.ex(0), 4)
+                y = self.mb.ler_bits(self.ey(0), 5)
+                m = self.mb.ler_bits(self.em(0), 2)
+                t = self.mb.ler_regs(self.et(1), 3)
+                with self.lock:
+                    self.x, self.y, self.m, self.t = x, y, m, t
+                    self.msgs += 4
+                    self.lat_ms = (time.perf_counter() - t0) * 1000 / 4
+                self.simular_processo(dt)   # nivel sempre calculado pelas bombas/valvula do CLP
+            except (OSError, IOError, ConnectionError, struct.error, ImportError, ValueError):
+                if self.online:
+                    self.evento("Comunicacao perdida com o CLP", "alarme")
+                self.online = False
+                self.mb.fechar()
+                time.sleep(1.0)
+            self.pos_ciclo()
+            time.sleep(POLL_S)
+
+    def simular_processo(self, dt):
+        entra = sum(self.y[:3]) * 1.6   # 1,6 %/s por bomba: B3 termina sozinha o enchimento
+        sai = 6.0 if self.y[4] else 0.0
+        self.nivel = max(0.0, min(100.0, self.nivel + (entra - sai) * dt))
+        s4 = 1 if self.nivel >= 90 else 0
+        s5 = 1 if self.nivel <= 10 else 0
+        if not self.simular:   # so le: nao escreve S4/S5 no CLP
+            return
+        if s4 != self.x[2]:
+            self.mb.escrever_bit(self.ex(2), s4)
+        if s5 != self.x[3]:
+            self.mb.escrever_bit(self.ex(3), s5)
+
+    def pos_ciclo(self):
+        with self.lock:
+            agora = time.time()
+            dt, self._ult_t = agora - self._ult_t, agora
+            for i in range(5):
+                if self.y[i]:
+                    self.horas[i] += dt
+            est = tuple(self.y + self.m + self.x)
+            if self.prev is not None:
+                for i, (nome, a, b) in enumerate(zip(NOMES, self.prev, est)):
+                    if a != b:
+                        if i == 7:        # S2 botao NA: 1 = apertado
+                            self.evento(f"{nome}: {'APERTADO' if b else 'liberado'}", "on" if b else "off")
+                        elif i == 8:      # S3 botao NF: 0 = apertado
+                            self.evento(f"{nome}: {'liberado' if b else 'APERTADO'}",
+                                        "off" if b else "on")
+                        else:
+                            self.evento(f"{nome}: {'LIGOU' if b else 'desligou'}",
+                                        "on" if b else "off")
+                        if i < 5 and b:
+                            self.partidas[i] += 1
+                # inicio de ciclo: alguma bomba ligou estando tudo parado
+                if not any(self.prev[:5]) and any(self.y[:3]) and self.ciclo_ini is None:
+                    self.ciclo_ini = agora
+                    self.evento("Inicio de batelada %d" % (self.bateladas + 1), "info")
+                # fim de ciclo: M1 subiu
+                if not self.prev[6] and self.m[1]:
+                    self.bateladas += 1
+                    if self.ciclo_ini:
+                        self.ult_ciclo = agora - self.ciclo_ini
+                    self.ciclo_ini = None
+                    self.evento("Batelada %d concluida (%.0f s)" % (self.bateladas, self.ult_ciclo), "on")
+                if not self.x[1] and self.prev[8]:
+                    self.ciclo_ini = None
+            self.prev = est
+            et = self.etapa()
+            if et != self.etapa_ant:
+                self.etapa_ant, self.etapa_ini = et, agora
+            al = {}
+            if not self.online:
+                al["com"] = "Falha de comunicacao com o CLP"
+            if self.nivel >= 98:
+                al["trans"] = "Nivel muito alto - risco de transbordo"
+            # parada so vira alarme quando o botao S3 e apertado (borda 1 -> 0), nao na leitura inicial
+            if self.online and self.prev is not None and not self.x[1] and getattr(self, "_x1_ok", False):
+                al["parada"] = "Parada acionada (S3 apertado)"
+            if self.x[1]:
+                self._x1_ok = True
+            if self.x[2] and self.x[3]:
+                al["sens"] = "Sensores S4 e S5 ativos ao mesmo tempo"
+            for k, v in al.items():
+                if k not in self.alarmes:
+                    self.evento("ALARME: " + v, "alarme")
+                    self.hist_al.append({"id": len(self.hist_al), "k": k, "hora": time.strftime("%H:%M:%S"),
+                                         "txt": v, "ativo": True, "rec": False})
+            for a in self.hist_al:
+                if a["ativo"] and a["k"] not in al:
+                    a["ativo"] = False
+            self.hist_al = [a for a in self.hist_al if a["ativo"] or not a["rec"]][-30:]
+            self.alarmes = al
+            if agora - self._ult_reg >= 1.0:
+                self._ult_reg = agora
+                self.hist.append((agora, round(self.nivel, 1)))
+                self.hist = [p for p in self.hist if agora - p[0] <= 120]
+                self.registro.append([time.strftime("%d/%m/%Y %H:%M:%S"), round(self.nivel, 1)]
+                                     + self.x + self.y + self.m + self.t)
+
+    def reconhecer(self):
+        with self.lock:
+            for a in self.hist_al:
+                a["rec"] = True
+        self.evento("Alarmes reconhecidos pelo operador")
+
+    def etapa(self):
+        if not self.online:
+            return "SEM COMUNICACAO"
+        if self.m[1]:
+            return "FIM DE CICLO"
+        if self.y[4]:
+            return "ESVAZIANDO"
+        if self.y[3]:
+            return "MISTURANDO"
+        if any(self.y[:3]):
+            return "ENCHENDO"
+        return "PARADO"
+
+    def estado(self):
+        with self.lock:
+            agora = time.time()
+            return {
+                "online": self.online, "offset": self.offset, "simular": self.simular,
+                "x": self.x, "y": self.y, "m": self.m, "t": self.t,
+                "nivel": round(self.nivel, 1), "etapa": self.etapa(),
+                "t_etapa": round(agora - self.etapa_ini),
+                "t_ciclo": round(agora - self.ciclo_ini) if self.ciclo_ini else 0,
+                "ult_ciclo": round(self.ult_ciclo), "bateladas": self.bateladas,
+                "horas": [round(h) for h in self.horas], "partidas": self.partidas,
+                "msgs": self.msgs, "lat": round(self.lat_ms, 1),
+                "uptime": round(agora - self.t_ini), "conexao": self.mb.descricao(),
+                "alarmes": list(self.alarmes.values()),
+                "hist_al": self.hist_al[::-1],
+                "eventos": self.eventos[-60:],
+                "hist": [[round(agora - t_, 1), n] for t_, n in self.hist],
+            }
+
+    def csv(self):
+        buf = io.StringIO()
+        w = csv.writer(buf, delimiter=";")
+        w.writerow(["data_hora", "nivel_%", "S2", "S3", "S4", "S5", "B1", "B2", "B3",
+                    "MIST", "VALV", "M0", "M1", "T1", "T2", "T3"])
+        with self.lock:
+            w.writerows(self.registro)
+        return buf.getvalue().encode("utf-8-sig")
+
+
+ponte = Ponte()
+
+
+# ------------------------------------------------------------- pagina web
+HTML = r"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SCADA - Processo de Mistura</title>
+<style>
+:root{--bg:#dfe3e8;--pn:#f7f8fa;--bd:#b9c2cc;--tx:#1f2933;--mt:#5b6b7b;--on:#2e9e46;--off:#9aa5b1;--al:#d32f2f;--ag:#0ea5e9;--hd:#2b3a4a}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{font-family:Segoe UI,Arial,sans-serif;background:var(--bg);color:var(--tx);display:flex;flex-direction:column;overflow:hidden;font-size:13px}
+header{background:linear-gradient(#3b4d61,#2b3a4a);color:#fff;display:flex;align-items:center;gap:14px;padding:0 14px;height:40px;flex:none}
+header h1{font-size:16px;margin:0;font-weight:600}
+header .proc{background:#fff;color:#1f2933;padding:2px 10px;border-radius:3px;font-weight:600;font-size:12px}
+.st{margin-left:auto;display:flex;gap:12px;align-items:center;font-size:12px}
+.pill{padding:3px 10px;border-radius:3px;font-weight:700;font-size:12px}
+.tool{display:flex;gap:8px;align-items:center;background:#eef1f4;border-bottom:1px solid var(--bd);padding:5px 14px;flex:none}
+.tool button{font:600 12px Segoe UI;border:1px solid #0003;border-radius:3px;padding:6px 14px;color:#fff;cursor:pointer}
+.tool button:active{filter:brightness(.85)}
+.b-on{background:var(--on)}.b-off{background:var(--al)}.b-ack{background:#e0a100}
+.tool label{font-size:12px;display:flex;align-items:center;gap:4px;margin-left:10px}
+.tool a{margin-left:auto;font-size:12px;color:#1e3a5f;font-weight:600}
+#banner{flex:none;height:28px;display:flex;align-items:center;gap:18px;padding:0 14px;font-weight:600;font-size:13px;color:#fff;background:#3f6e3f}
+#banner.al{background:var(--al);animation:pisca 1s steps(2) infinite}
+@keyframes pisca{50%{background:#a52020}}
+#banner span b{font-weight:800}
+.main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 290px;gap:8px;padding:8px 8px 0}
+.pn{background:var(--pn);border:1px solid var(--bd);border-radius:3px;display:flex;flex-direction:column;min-height:0}
+.pn h2{margin:0;padding:4px 10px;font-size:11px;letter-spacing:.6px;color:#fff;background:#5b6b7b;text-transform:uppercase;flex:none}
+.pn .c{padding:6px 10px;overflow:auto;min-height:0}
+.sin{position:relative}
+.sin svg{width:100%;height:100%;display:block}
+.side{display:flex;flex-direction:column;gap:8px;min-height:0;overflow:auto}
+.pipe{fill:none;stroke:#1f2933;stroke-width:6}
+.flow{fill:none;stroke:var(--ag);stroke-width:6;stroke-dasharray:16 14;animation:fl .7s linear infinite;opacity:0}
+.flow.on{opacity:1}@keyframes fl{to{stroke-dashoffset:-30}}
+.eq{fill:#fff;stroke:#1f2933;stroke-width:6}.eq.on{fill:#a7f3c0}
+.lbl{font:700 34px Segoe UI,Arial;fill:#1f2933}.lblbox{fill:#fff;stroke:#1f2933;stroke-width:3}
+#prop{transform-origin:745px 685px}#prop.on{animation:rot .6s linear infinite}@keyframes rot{to{transform:rotate(360deg)}}
+.sens{fill:var(--off);stroke:#1f2933;stroke-width:2}.sens.on{fill:#facc15}
+.card rect.bg{fill:#fff;stroke:#8a96a3;stroke-width:2}
+.card rect.hd{fill:#9aa5b1}.card.on rect.hd{fill:var(--on)}.card.wait rect.hd{fill:#3b82c4}.card.alm rect.hd{fill:var(--al)}
+.card text{font:19px Consolas,monospace;fill:#1f2933}.card text.h{font:700 20px Segoe UI;fill:#fff}
+.row{display:flex;justify-content:space-between;align-items:center;padding:2px 0}
+.led{width:11px;height:11px;border-radius:50%;background:var(--off);display:inline-block;margin-right:7px;vertical-align:middle}
+.led.on{background:var(--on);box-shadow:0 0 5px var(--on)}
+.bar{height:7px;background:#e1e5ea;border-radius:3px;overflow:hidden;margin:1px 0 5px}.bar i{display:block;height:100%;background:var(--ag);width:0}
+.alr{font-size:12px;padding:3px 0;border-bottom:1px solid #e5e8ec}.alr.at{color:var(--al);font-weight:700}.alr.rc{color:var(--mt)}
+.bottom{flex:none;height:170px;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) 290px;gap:8px;padding:8px}
+#ev{font:12px Consolas,monospace}#ev div{padding:1px 0;border-bottom:1px solid #eceff2;white-space:nowrap}
+.ev-alarme{color:var(--al);font-weight:700}.ev-on{color:var(--on)}.ev-off{color:var(--mt)}
+canvas{width:100%;height:100%;display:block}
+.kv{display:grid;grid-template-columns:1fr auto;gap:2px 8px;font-size:12px}.kv b{text-align:right}
+</style></head><body>
+<header><h1>SCADA</h1><span class="proc">Mistura &mdash; Linha 1</span>
+<div class="st"><span id="etapa" class="pill" style="background:#3b82c4">--</span>
+<span id="com" class="pill">--</span><span>Operador: <b>Anônimo</b></span><span id="hora"></span></div></header>
+<div class="tool">
+ <button class="b-on" onclick="cmd('partida')">&#9654; PARTIDA (S2)</button>
+ <button class="b-off" onclick="cmd('parada')">&#9632; PARADA (S3)</button>
+ <button class="b-ack" onclick="cmd('reconhecer')">&#10003; RECONHECER ALARMES</button>
+ <label><input type="checkbox" id="sim" onchange="cmd('simular',this.checked)"> S4/S5 automáticos pelo nível</label>
+ <label><input type="radio" name="of" value="1" onchange="cmd('offset',1)"> COM deslocamento</label>
+ <label><input type="radio" name="of" value="0" onchange="cmd('offset',0)"> SEM deslocamento</label>
+ <a href="/api/csv">&#11015; Histórico CSV</a>
+</div>
+<div id="banner">--</div>
+<div class="main">
+ <div class="pn sin"><h2>Sinótico &mdash; Mistura</h2>
+ <svg viewBox="-235 20 1720 1060" preserveAspectRatio="xMidYMid meet">
+  <defs>
+   <clipPath id="tq"><path d="M535,462 Q745,380 955,462 L955,775 Q745,860 535,775 Z"/></clipPath>
+   <marker id="ar" markerWidth="8" markerHeight="8" refX="5" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#1f2933"/></marker>
+  </defs>
+  <path class="pipe" d="M90,113 H172"/><path class="pipe" d="M90,338 H172"/><path class="pipe" d="M90,570 H172"/>
+  <path class="pipe" d="M268,113 H738 V398" marker-end="url(#ar)"/>
+  <path class="pipe" d="M268,338 H408 V245 H670 V403" marker-end="url(#ar)"/>
+  <path class="pipe" d="M268,570 H478 V338 H605 V410" marker-end="url(#ar)"/>
+  <path id="f1" class="flow" d="M90,113 H172 M268,113 H738 V398"/>
+  <path id="f2" class="flow" d="M90,338 H172 M268,338 H408 V245 H670 V403"/>
+  <path id="f3" class="flow" d="M90,570 H172 M268,570 H478 V338 H605 V410"/>
+  <g><path class="eq" d="M175,160 L165,170 H275 L265,160"/><circle id="p1" class="eq" cx="220" cy="113" r="48"/><path d="M236,95 L268,113 L236,131 Z" fill="#1f2933"/>
+   <rect class="lblbox" x="119" y="184" width="203" height="53"/><text class="lbl" x="220" y="222" text-anchor="middle">Bomba 1</text></g>
+  <g><path class="eq" d="M175,385 L165,395 H275 L265,385"/><circle id="p2" class="eq" cx="220" cy="338" r="48"/><path d="M236,320 L268,338 L236,356 Z" fill="#1f2933"/>
+   <rect class="lblbox" x="119" y="409" width="203" height="53"/><text class="lbl" x="220" y="447" text-anchor="middle">Bomba 2</text></g>
+  <g><path class="eq" d="M175,617 L165,627 H275 L265,617"/><circle id="p3" class="eq" cx="220" cy="570" r="48"/><path d="M236,552 L268,570 L236,588 Z" fill="#1f2933"/>
+   <rect class="lblbox" x="119" y="642" width="203" height="53"/><text class="lbl" x="220" y="681" text-anchor="middle">Bomba 3</text></g>
+  <rect x="555" y="790" width="22" height="85" class="eq" style="stroke-width:5"/><rect x="540" y="875" width="56" height="12" class="eq" style="stroke-width:4"/>
+  <rect x="905" y="790" width="22" height="85" class="eq" style="stroke-width:5"/><rect x="890" y="875" width="56" height="12" class="eq" style="stroke-width:4"/>
+  <path class="pipe" d="M740,850 V955 H862"/>
+  <rect x="713" y="838" width="54" height="22" class="eq" style="stroke-width:5"/>
+  <path d="M535,462 Q745,380 955,462 L955,775 Q745,860 535,775 Z" fill="#fff"/>
+  <rect id="liq" clip-path="url(#tq)" x="530" y="860" width="430" height="0" fill="#7dd3fc"/>
+  <path d="M535,462 Q745,380 955,462 L955,775 Q745,860 535,775 Z" fill="none" stroke="#1f2933" stroke-width="6"/>
+  <text class="lbl" x="745" y="530" text-anchor="middle" style="font-size:40px">Reservatório</text>
+  <text id="nivtxt" x="870" y="600" text-anchor="middle" style="font:700 30px Segoe UI;fill:#0c4a6e"></text>
+  <rect x="800" y="393" width="60" height="17" class="eq" style="stroke-width:5"/>
+  <rect id="mot" x="790" y="313" width="78" height="68" rx="6" class="eq"/>
+  <path d="M808,330 V365 M820,330 V365 M832,330 V365 M844,330 V365" stroke="#1f2933" stroke-width="4"/>
+  <line x1="745" y1="555" x2="745" y2="672" stroke="#1f2933" stroke-width="5"/>
+  <g id="prop"><ellipse cx="708" cy="672" rx="34" ry="16" class="eq" style="stroke-width:5"/><ellipse cx="782" cy="672" rx="34" ry="16" class="eq" style="stroke-width:5"/><ellipse cx="745" cy="702" rx="24" ry="18" class="eq" style="stroke-width:5"/></g>
+  <text class="lbl" x="745" y="760" text-anchor="middle">Misturador</text>
+  <line x1="955" y1="499" x2="1000" y2="499" stroke="#1f2933" stroke-width="4"/><circle id="s4" class="sens" cx="1012" cy="499" r="12"/>
+  <text x="1032" y="508" style="font:700 26px Segoe UI">S4 nível máx</text>
+  <line x1="955" y1="757" x2="1000" y2="757" stroke="#1f2933" stroke-width="4"/><circle id="s5" class="sens" cx="1012" cy="757" r="12"/>
+  <text x="1032" y="766" style="font:700 26px Segoe UI">S5 nível mín</text>
+  <path id="fv" class="flow" d="M740,850 V955 H862 M958,955 H1180"/>
+  <path id="val" class="eq" d="M862,930 L958,980 V930 L862,980 Z" style="stroke-width:5"/>
+  <path d="M910,955 V915 M890,913 H930" stroke="#1f2933" stroke-width="6"/>
+  <path class="pipe" d="M958,955 H1180" marker-end="url(#ar)"/>
+  <rect class="lblbox" x="800" y="990" width="226" height="78"/><text class="lbl" x="913" y="1022" text-anchor="middle" style="font-size:30px">Válvula de</text><text class="lbl" x="913" y="1056" text-anchor="middle" style="font-size:30px">descarga</text>
+  <rect class="lblbox" x="1193" y="922" width="197" height="66" style="stroke-width:4"/><text class="lbl" x="1291" y="969" text-anchor="middle" style="font-size:40px">Saída</text>
+  <g id="cards"></g>
+ </svg></div>
+ <div class="side">
+  <div class="pn"><h2>Estados</h2><div class="c" id="estados"></div></div>
+  <div class="pn"><h2>Temporizadores</h2><div class="c" id="tim"></div></div>
+  <div class="pn" style="flex:1"><h2>Alarmes</h2><div class="c" id="alarmes"></div></div>
+ </div>
+</div>
+<div class="bottom">
+ <div class="pn"><h2>Tendência do nível (2 min)</h2><div class="c" style="flex:1;padding:4px"><canvas id="tr"></canvas></div></div>
+ <div class="pn"><h2>Eventos</h2><div class="c" id="ev" style="flex:1"></div></div>
+ <div class="pn"><h2>Produção / Comunicação</h2><div class="c kv" id="prod"></div></div>
+</div>
+<script>
+const CAP=1000,VB=16,VS=60; // capacidade (L), vazao por bomba e da valvula (L/s) - simulados
+const N=["Bomba 1","Bomba 2","Bomba 3","Misturador","Válvula descarga","M0 etapa mistura","M1 fim de ciclo"];
+const $=id=>document.getElementById(id);
+const hms=s=>{s=Math.max(0,s|0);return [s/3600|0,(s%3600)/60|0,s%60].map(v=>String(v).padStart(2,'0')).join(':')};
+function cmd(a,v){fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({acao:a,valor:v})})}
+function tg(id,on){$(id).classList.toggle('on',!!on)}
+// ---- cartoes de informacao no sinotico
+const CARDS=[
+ {id:'cB1',x:-225,y:45,w:300,n:5},{id:'cB2',x:-225,y:270,w:300,n:5},{id:'cB3',x:-225,y:502,w:300,n:5},
+ {id:'cMX',x:900,y:215,w:370,n:4},{id:'cTQ',x:1235,y:420,w:250,n:6},
+ {id:'cXV',x:420,y:905,w:330,n:4},{id:'cBT',x:900,y:35,w:585,n:4}];
+(function(){let h='';CARDS.forEach(c=>{const H=36+c.n*30+10;
+ h+=`<g class="card" id="${c.id}"><rect class="bg" x="${c.x}" y="${c.y}" width="${c.w}" height="${H}" rx="4"/>
+ <rect class="hd" x="${c.x}" y="${c.y}" width="${c.w}" height="34" rx="4"/><text class="h" id="${c.id}h" x="${c.x+10}" y="${c.y+25}"></text>`;
+ for(let i=0;i<c.n;i++)h+=`<text id="${c.id}l${i}" x="${c.x+12}" y="${c.y+64+i*30}"></text>`;h+='</g>'});$('cards').innerHTML=h})();
+function card(id,st,head,lines){const g=$(id);g.classList.remove('on','wait','alm');if(st)g.classList.add(st);
+ $(id+'h').textContent=head;lines.forEach((t,i)=>{const e=$(id+'l'+i);if(e)e.textContent=t})}
+let nEv='',cfg=false;
+async function tick(){
+ try{
+  const s=await (await fetch('/api/state')).json(),sim=true;
+  $('com').textContent=s.online?'CLP ONLINE':'CLP OFFLINE';$('com').style.background=s.online?'#2e9e46':'#d32f2f';
+  $('etapa').textContent='ETAPA: '+s.etapa;$('hora').textContent=new Date().toLocaleString('pt-BR');
+  if(!cfg){$('sim').checked=sim;document.querySelector(`input[name=of][value="${s.offset}"]`).checked=true;cfg=true}
+  ['p1','p2','p3'].forEach((p,i)=>{tg(p,s.y[i]);tg('f'+(i+1),s.y[i])});
+  tg('mot',s.y[3]);tg('prop',s.y[3]);tg('val',s.y[4]);tg('fv',s.y[4]);tg('s4',s.x[2]);tg('s5',s.x[3]);
+  const h=(860-395)*s.nivel/100;$('liq').setAttribute('y',860-h);$('liq').setAttribute('height',h);
+  $('nivtxt').textContent=sim?s.nivel.toFixed(0)+' %':'';
+  const vol=sim?(s.nivel*CAP/100).toFixed(0)+' L':'--';
+  // banner
+  const b=$('banner');
+  if(s.alarmes.length){b.className='al';b.innerHTML='&#9888; '+s.alarmes.join('  |  ')}
+  else{b.className='';b.innerHTML=`<span>Batelada <b>${s.bateladas+1}</b></span><span>Etapa: <b>${s.etapa}</b> (${hms(s.t_etapa)})</span><span>Ciclo atual: <b>${hms(s.t_ciclo)}</b></span><span>Último ciclo: <b>${hms(s.ult_ciclo)}</b></span><span>Nível: <b>${sim?s.nivel.toFixed(0)+' %':'--'}</b></span><span>Volume: <b>${vol}</b></span>`}
+  // cartoes
+  const K=[100,150,100];
+  [0,1,2].forEach(i=>{const on=s.y[i];
+   const tim=i<2?`T${i+1}: ${(s.t[i]/10).toFixed(1)} / ${K[i]/10} s`:'Desliga: no S4 (nív. máx)';
+   card('cB'+(i+1),on?'on':'',`B${i+1} — ${on?'OPERANDO':'PARADA'}`,
+    [`Vazão:     ${on&&sim?VB.toFixed(1)+' L/s':'0.0 L/s'}`,tim,`Tempo lig.: ${hms(s.horas[i])}`,`Partidas:  ${s.partidas[i]}`,`Saída CLP: Y00${i}`])});
+  card('cMX',s.y[3]?'on':(s.m[0]?'wait':''),`MISTURADOR M-01 — ${s.y[3]?'GIRANDO':'PARADO'}`,
+   [`T3 mistura: ${(s.t[2]/10).toFixed(1)} / 10 s`,`Tempo lig.: ${hms(s.horas[3])}`,`Partidas:   ${s.partidas[3]}`,`Saída CLP:  Y003`]);
+  const tqst=s.alarmes.some(a=>a.includes('Nivel'))?'alm':(s.y[0]||s.y[1]||s.y[2]||s.y[4]?'on':'');
+  card('cTQ',tqst,'TQ-01 RESERVATÓRIO',
+   [`Nível: ${sim?s.nivel.toFixed(1)+' %':'--'}`,`Volume: ${vol}`,`Capac.: ${CAP} L`,`S4 máx: ${s.x[2]?'ATIVO':'inativo'}`,`S5 mín: ${s.x[3]?'ATIVO':'inativo'}`,`Status: ${s.y[4]?'esvaziando':(s.y[0]||s.y[1]||s.y[2])?'enchendo':s.y[3]?'misturando':'estável'}`]);
+  card('cXV',s.y[4]?'on':'',`XV-01 VÁLVULA — ${s.y[4]?'ABERTA':'FECHADA'}`,
+   [`Vazão saída: ${s.y[4]&&sim?VS.toFixed(1)+' L/s':'0.0 L/s'}`,`Tempo aberta: ${hms(s.horas[4])}`,`Aberturas:    ${s.partidas[4]}`,`Saída CLP:    Y004`]);
+  const bst=s.m[1]?'on':(s.etapa==='PARADO'?'':(s.etapa==='SEM COMUNICACAO'?'alm':'wait'));
+  card('cBT',bst,`BATELADA ${s.bateladas+1} — ${s.etapa}`,
+   [`Tempo etapa: ${hms(s.t_etapa)}   Ciclo atual: ${hms(s.t_ciclo)}`,
+    `Último ciclo: ${hms(s.ult_ciclo)}  Concluídas:  ${s.bateladas}`,
+    `Mistura (M0): ${s.m[0]?'SIM':'não'}     Fim ciclo (M1): ${s.m[1]?'SIM':'não'}`,
+    `Receita: Mistura padrão — 3 componentes`]);
+  // lateral
+  $('estados').innerHTML=N.map((n,i)=>{const v=i<5?s.y[i]:s.m[i-5];return `<div class="row"><span><i class="led ${v?'on':''}"></i>${n}</span><b>${v?'LIGADO':'desl.'}</b></div>`}).join('');
+  const TN=['T1 - Bomba 1','T2 - Bomba 2','T3 - Mistura'];
+  $('tim').innerHTML=s.t.map((v,i)=>`<div class="row"><span>${TN[i]}</span><span>${(v/10).toFixed(1)} / ${K[i]/10} s</span></div><div class="bar"><i style="width:${Math.min(100,v/K[i]*100)}%"></i></div>`).join('');
+  $('alarmes').innerHTML=s.hist_al.length?s.hist_al.map(a=>`<div class="alr ${a.ativo?'at':'rc'}">${a.hora} ${a.ativo?'&#9888;':'&#10003;'} ${a.txt}<br><small>${a.ativo?'ATIVO':'normalizado'} · ${a.rec?'reconhecido':'não reconhecido'}</small></div>`).join(''):'<span style="color:#2e9e46">Nenhum alarme</span>';
+  $('prod').innerHTML=`<span>Bateladas concluídas</span><b>${s.bateladas}</b><span>Último ciclo</span><b>${hms(s.ult_ciclo)}</b>
+   <span>Volume produzido</span><b>${sim?(s.bateladas*CAP)+' L':'--'}</b><span>SCADA em operação</span><b>${hms(s.uptime)}</b>
+   <span>Conexão</span><b>${s.conexao}</b><span>Mensagens Modbus</span><b>${s.msgs}</b><span>Latência média</span><b>${s.lat} ms</b>`;
+  const last=s.eventos.length+'|'+(s.eventos.length?s.eventos[s.eventos.length-1].hora:'');
+  if(last!==nEv){nEv=last;$('ev').innerHTML=s.eventos.slice().reverse().map(e=>`<div class="ev-${e.tipo}">${e.hora}&nbsp; ${e.txt}</div>`).join('')}
+  trend(s.hist);
+ }catch(e){$('com').textContent='SCADA SEM SERVIDOR';$('com').style.background='#d32f2f'}
+}
+function trend(h){
+ const c=$('tr'),r=c.getBoundingClientRect();c.width=r.width;c.height=r.height;
+ const g=c.getContext('2d'),W=c.width,H=c.height;g.clearRect(0,0,W,H);
+ g.font='11px Segoe UI';g.fillStyle='#5b6b7b';g.strokeStyle='#e1e5ea';
+ [0,50,100].forEach(p=>{const y=H-16-(H-26)*p/100;g.beginPath();g.moveTo(34,y);g.lineTo(W-4,y);g.stroke();g.fillText(p+'%',4,y+4)});
+ g.fillText('-120 s',34,H-3);g.fillText('agora',W-34,H-3);
+ [[90,'S4'],[10,'S5']].forEach(([p,t])=>{const y=H-16-(H-26)*p/100;g.setLineDash([4,4]);g.strokeStyle='#e0a100';g.beginPath();g.moveTo(34,y);g.lineTo(W-4,y);g.stroke();g.setLineDash([]);g.fillStyle='#a16207';g.fillText(t,W-22,y-3)});
+ if(h.length<2)return;g.strokeStyle='#0ea5e9';g.lineWidth=2;g.beginPath();
+ h.forEach(([age,n],i)=>{const x=34+(W-38)*(1-age/120),y=H-16-(H-26)*n/100;i?g.lineTo(x,y):g.moveTo(x,y)});g.stroke();
+}
+setInterval(tick,300);tick();
+</script></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+        elif self.path == "/api/state":
+            self._send(200, json.dumps(ponte.estado()).encode(), "application/json")
+        elif self.path == "/api/csv":
+            nome = time.strftime("historico_%Y%m%d_%H%M%S.csv")
+            self._send(200, ponte.csv(), "text/csv; charset=utf-8",
+                       {"Content-Disposition": f'attachment; filename="{nome}"'})
+        else:
+            self._send(404, b"nao encontrado", "text/plain")
+
+    def do_POST(self):
+        if self.path != "/api/cmd":
+            return self._send(404, b"", "text/plain")
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            d = json.loads(self.rfile.read(n) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            return self._send(400, b"json invalido", "text/plain")
+        a = d.get("acao")
+        if a == "partida":
+            ponte.pulso(0)
+            ponte.evento("Comando PARTIDA enviado pelo SCADA")
+        elif a == "parada":
+            ponte.pulso(1)
+            ponte.evento("Comando PARADA enviado pelo SCADA")
+        elif a == "simular":
+            ponte.simular = bool(d.get("valor"))
+            ponte.evento("Simulacao do processo " + ("ligada" if ponte.simular else "desligada"))
+        elif a == "reconhecer":
+            ponte.reconhecer()
+        elif a == "offset":
+            ponte.offset = 1 if d.get("valor") else 0
+            ponte.evento(f"Enderecamento: {'COM' if ponte.offset else 'SEM'} deslocamento")
+        else:
+            return self._send(400, b"acao desconhecida", "text/plain")
+        self._send(200, b'{"ok":true}', "application/json")
+
+
+def main():
+    threading.Thread(target=ponte.loop, daemon=True).start()
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", WEB_PORT), Handler)
+    except OSError:
+        print(f"A porta {WEB_PORT} ja esta em uso. Feche a outra copia do SCADA.")
+        input("Enter para sair...")
+        return
+    url = f"http://localhost:{WEB_PORT}"
+    print(f"SCADA web rodando em {url}")
+    print("Outros dispositivos da rede: http://<IP deste PC>:%d" % WEB_PORT)
+    print("Deixe esta janela aberta. Ctrl+C para encerrar.")
+    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

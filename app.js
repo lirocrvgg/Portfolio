@@ -51,7 +51,3 @@ marca.addEventListener('click', () => {
   fimDoPulso = setTimeout(() => marca.classList.remove('energizada'), 1200);
 });
 
-const voltarTopo = document.querySelector('.voltar-topo');
-new IntersectionObserver(([cabecalho]) => {
-  voltarTopo.hidden = cabecalho.isIntersecting;
-}).observe(document.getElementById('inicio'));
